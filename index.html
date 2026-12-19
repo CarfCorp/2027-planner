@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2027 Planner</title>
+<style>
+/* ---------- LEARN: CSS variables ----------
+   Colors live in one place. Change a value here and the whole app updates. */
+:root{--bg:#f2f4f5;--surface:#fff;--ink:#1b2733;--muted:#5d6b76;--line:#d5dce0;--accent:#2f6f5e;--on-accent:#fff;--danger:#b5483a}
+@media (prefers-color-scheme:dark){
+  :root{--bg:#12191f;--surface:#1b252d;--ink:#e8edf0;--muted:#98a6b0;--line:#2c3a45;--accent:#5fb89f;--on-accent:#0f1a16;--danger:#e08a7c}
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:640px;margin:0 auto;padding:20px 16px 80px}
+h1{font:700 1.6rem/1.2 Georgia,serif;margin:0 0 16px}
+h2{font-size:1.05rem;margin:20px 0 8px}
+nav{display:flex;gap:4px;background:var(--line);padding:4px;border-radius:10px;margin-bottom:20px}
+nav button{flex:1;border:0;background:none;color:var(--muted);padding:9px;border-radius:7px;font:inherit;font-weight:600;cursor:pointer}
+nav button[aria-selected=true]{background:var(--surface);color:var(--ink)}
+button,input,select,textarea{font:inherit;color:inherit}
+:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+input,select,textarea{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:9px 10px;min-width:0}
+input[type=text]{flex:1}
+.primary{background:var(--accent);color:var(--on-accent);border:0;border-radius:8px;padding:9px 16px;font-weight:600;cursor:pointer}
+.list{list-style:none;margin:0;padding:0}
+.list li{display:flex;align-items:center;gap:10px;background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-bottom:6px}
+.list li .grow{flex:1}
+.list .done{text-decoration:line-through;color:var(--muted)}
+.small{color:var(--muted);font-size:.88rem}
+.del{border:0;background:none;color:var(--danger);cursor:pointer;font-size:1.1rem;padding:4px 8px}
+.empty{color:var(--muted);padding:8px 0}
+/* Calendar grid */
+.cal-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
+.cal-head button{border:1px solid var(--line);background:var(--surface);border-radius:8px;padding:6px 14px;cursor:pointer}
+.cal-head button:disabled{opacity:.35;cursor:default}
+.grid{display:grid;grid-template-columns:repeat(7,1fr);gap:4px}
+.grid .dow{text-align:center;color:var(--muted);font-size:.85rem;padding:4px 0}
+.day{aspect-ratio:1;border:1px solid var(--line);background:var(--surface);border-radius:8px;cursor:pointer;position:relative}
+.day[aria-pressed=true]{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
+.day.today{border-width:2px;border-color:var(--ink)}
+.day .dot{position:absolute;bottom:5px;left:50%;width:6px;height:6px;margin-left:-3px;border-radius:50%;background:var(--accent)}
+.day[aria-pressed=true] .dot{background:var(--on-accent)}
+.day .dot.w{background:var(--danger);margin-left:3px}
+.day .dot.e+.dot.w{margin-left:3px}
+.day .dot.e:has(+ .w){margin-left:-8px}
+</style>
+</head>
+<body>
+<main>
+  <h1>2027 Planner</h1>
+  <nav role="tablist" id="tabs">
+    <button role="tab" data-tab="todos">To-dos</button>
+    <button role="tab" data-tab="calendar">Calendar</button>
+    <button role="tab" data-tab="workouts">Workouts</button>
+  </nav>
+  <section id="view"></section>
+</main>
+
+<script>
+/* ---------- LEARN: state + storage ----------
+   "state" is all your data in one object. save() writes it to the browser's
+   localStorage (stays on this device), and load() reads it back at startup. */
+const KEY = "planner2027";
+let state = { todos: [], events: [], workouts: [] };
+try { state = { ...state, ...JSON.parse(localStorage.getItem(KEY) || "{}") }; } catch (e) {}
+const save = () => { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {} };
+
+/* UI state (not saved) */
+let tab = "todos", month = 0, selected = null;
+
+/* ---------- helpers ---------- */
+const $ = (s, el = document) => el.querySelector(s);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const id = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+const iso = (y, m, d) => `${y}-${String(m + 1).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+const nice = s => new Date(s + "T12:00").toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" });
+const now = new Date();
+const todayISO = iso(now.getFullYear(), now.getMonth(), now.getDate());
+if (now.getFullYear() === 2027) month = now.getMonth();
+const defaultDate = () => selected || (now.getFullYear() === 2027 ? todayISO : "2027-01-01");
+
+/* ---------- LEARN: render ----------
+   Each tab has a function that builds HTML as text and puts it on the page.
+   After any change we save() and render() again. Simple and easy to follow. */
+function render() {
+  document.querySelectorAll("#tabs button").forEach(b => b.setAttribute("aria-selected", b.dataset.tab === tab));
+  $("#view").innerHTML = { todos: todosView, calendar: calendarView, workouts: workoutsView }[tab]();
+}
+
+function todosView() {
+  const items = state.todos.map(t => `
+    <li><input type="checkbox" data-act="toggle" data-id="${t.id}" ${t.done ? "checked" : ""} aria-label="Done">
+    <span class="grow ${t.done ? "done" : ""}">${esc(t.text)}</span>
+    <button class="del" data-act="del-todo" data-id="${t.id}" aria-label="Delete to-do">✕</button></li>`).join("");
+  return `<div class="row"><input type="text" id="todo-text" placeholder="Add a to-do" aria-label="New to-do">
+    <button class="primary" data-act="add-todo">Add</button></div>
+    ${items ? `<ul class="list">${items}</ul>` : `<p class="empty">Nothing to do yet. Add your first to-do above.</p>`}`;
+}
+
+function calendarView() {
+  const first = new Date(2027, month, 1).getDay();
+  const days = new Date(2027, month + 1, 0).getDate();
+  let cells = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"].map(d => `<div class="dow">${d}</div>`).join("");
+  cells += "<div></div>".repeat(first);
+  for (let d = 1; d <= days; d++) {
+    const date = iso(2027, month, d);
+    const e = state.events.some(x => x.date === date), w = state.workouts.some(x => x.date === date);
+    cells += `<button class="day ${date === todayISO ? "today" : ""}" data-act="pick" data-date="${date}" aria-pressed="${date === selected}" aria-label="${nice(date)}">
+      ${d}${e ? '<span class="dot e"></span>' : ""}${w ? '<span class="dot w"></span>' : ""}</button>`;
+  }
+  const monthName = new Date(2027, month, 1).toLocaleDateString(undefined, { month: "long" });
+  let detail = `<p class="empty">Pick a day to see or add events.</p>`;
+  if (selected) {
+    const ev = state.events.filter(x => x.date === selected).sort((a, b) => a.time.localeCompare(b.time));
+    const wo = state.workouts.filter(x => x.date === selected);
+    detail = `<h2>${nice(selected)}</h2>
+      <ul class="list">${ev.map(x => `<li><span class="grow"><strong>${x.time ? esc(x.time) + " " : ""}</strong>${esc(x.title)}</span>
+        <button class="del" data-act="del-event" data-id="${x.id}" aria-label="Delete event">✕</button></li>`).join("")}
+        ${wo.map(x => `<li><span class="grow">Workout: ${esc(x.type)}, ${x.mins} min</span></li>`).join("")}</ul>
+      ${ev.length || wo.length ? "" : `<p class="empty">Nothing scheduled.</p>`}
+      <div class="row"><input type="time" id="ev-time" aria-label="Time">
+      <input type="text" id="ev-title" placeholder="New event" aria-label="Event title">
+      <button class="primary" data-act="add-event">Add event</button></div>`;
+  }
+  return `<div class="cal-head"><button data-act="prev" ${month === 0 ? "disabled" : ""}>Prev</button><strong>${monthName} 2027</strong>
+    <button data-act="next" ${month === 11 ? "disabled" : ""}>Next</button></div>
+    <div class="grid">${cells}</div>
+    <p class="small">Green dot: event. Red dot: workout.</p>${detail}`;
+}
+
+function workoutsView() {
+  const list = [...state.workouts].sort((a, b) => b.date.localeCompare(a.date));
+  const total = state.workouts.length;
+  const items = list.map(w => `<li><span class="grow"><strong>${esc(w.type)}</strong>, ${w.mins} min
+    <span class="small">${nice(w.date)}${w.notes ? " · " + esc(w.notes) : ""}</span></span>
+    <button class="del" data-act="del-workout" data-id="${w.id}" aria-label="Delete workout">✕</button></li>`).join("");
+  return `<h2>Log a workout</h2>
+    <div class="row"><input type="date" id="w-date" value="${defaultDate()}" min="2027-01-01" max="2027-12-31" aria-label="Date">
+    <select id="w-type" aria-label="Type"><option>Strength</option><option>Run</option><option>Walk</option><option>Cycling</option><option>Yoga</option><option>Other</option></select>
+    <input type="number" id="w-mins" min="1" placeholder="Minutes" style="width:100px" aria-label="Minutes"></div>
+    <div class="row"><input type="text" id="w-notes" placeholder="Notes (optional)" aria-label="Notes">
+    <button class="primary" data-act="add-workout">Save workout</button></div>
+    <h2>History <span class="small">${total} logged</span></h2>
+    ${items ? `<ul class="list">${items}</ul>` : `<p class="empty">No workouts yet. Log your first one above.</p>`}`;
+}
+
+/* ---------- LEARN: events ----------
+   One click listener for the whole page. Each button has a data-act label
+   that tells us what to do. */
+document.addEventListener("click", e => {
+  const t = e.target.closest("[data-tab],[data-act]");
+  if (!t) return;
+  if (t.dataset.tab) { tab = t.dataset.tab; return render(); }
+  const a = t.dataset.act, v = s => ($(s) ? $(s).value.trim() : "");
+  if (a === "add-todo" && v("#todo-text")) state.todos.push({ id: id(), text: v("#todo-text"), done: false });
+  else if (a === "toggle") { const x = state.todos.find(x => x.id === t.dataset.id); x.done = !x.done; }
+  else if (a === "del-todo") state.todos = state.todos.filter(x => x.id !== t.dataset.id);
+  else if (a === "prev") month--;
+  else if (a === "next") month++;
+  else if (a === "pick") selected = t.dataset.date;
+  else if (a === "add-event" && v("#ev-title")) state.events.push({ id: id(), date: selected, time: v("#ev-time"), title: v("#ev-title") });
+  else if (a === "del-event") state.events = state.events.filter(x => x.id !== t.dataset.id);
+  else if (a === "add-workout" && v("#w-date") && Number(v("#w-mins")) > 0)
+    state.workouts.push({ id: id(), date: v("#w-date"), type: v("#w-type"), mins: Number(v("#w-mins")), notes: v("#w-notes") });
+  else if (a === "del-workout") state.workouts = state.workouts.filter(x => x.id !== t.dataset.id);
+  else return;
+  save(); render();
+});
+/* Press Enter in a text box to add */
+document.addEventListener("keydown", e => {
+  if (e.key !== "Enter") return;
+  const map = { "todo-text": "add-todo", "ev-title": "add-event" };
+  const btn = map[e.target.id] && $(`[data-act=${map[e.target.id]}]`);
+  if (btn) btn.click();
+});
+render();
+</script>
+</body>
+</html>
