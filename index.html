@@ -46,6 +46,11 @@ input[type=text]{flex:1}
 .day .dot.w{background:var(--danger);margin-left:3px}
 .day .dot.e+.dot.w{margin-left:3px}
 .day .dot.e:has(+ .w){margin-left:-8px}
+.total{font:700 2.2rem/1.1 Georgia,serif;margin:12px 0 0;font-variant-numeric:tabular-nums}
+.amt{font-variant-numeric:tabular-nums;font-weight:600}
+.warn{color:var(--danger);font-weight:600}
+details{margin-top:16px}
+summary{cursor:pointer;font-weight:600;padding:6px 0}
 </style>
 </head>
 <body>
@@ -55,6 +60,7 @@ input[type=text]{flex:1}
     <button role="tab" data-tab="todos">To-dos</button>
     <button role="tab" data-tab="calendar">Calendar</button>
     <button role="tab" data-tab="workouts">Workouts</button>
+    <button role="tab" data-tab="savings">Savings</button>
   </nav>
   <section id="view"></section>
 </main>
@@ -64,7 +70,13 @@ input[type=text]{flex:1}
    "state" is all your data in one object. save() writes it to the browser's
    localStorage (stays on this device), and load() reads it back at startup. */
 const KEY = "planner2027";
-let state = { todos: [], events: [], workouts: [] };
+let state = {
+  todos: [], events: [], workouts: [], savings: [],
+  allocations: [ /* your target split: edit in the app */
+    { id: "a1", name: "VTI", pct: 55 }, { id: "a2", name: "VXUS", pct: 25 },
+    { id: "a3", name: "BND", pct: 10 }, { id: "a4", name: "Individual stocks", pct: 10 }
+  ]
+};
 try { state = { ...state, ...JSON.parse(localStorage.getItem(KEY) || "{}") }; } catch (e) {}
 const save = () => { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {} };
 
@@ -80,6 +92,7 @@ const nice = s => new Date(s + "T12:00").toLocaleDateString(undefined, { weekday
 const now = new Date();
 const todayISO = iso(now.getFullYear(), now.getMonth(), now.getDate());
 if (now.getFullYear() === 2027) month = now.getMonth();
+let sMonth = month, allocOpen = false; /* savings month + whether the targets panel is open */
 const defaultDate = () => selected || (now.getFullYear() === 2027 ? todayISO : "2027-01-01");
 
 /* ---------- LEARN: render ----------
@@ -87,7 +100,7 @@ const defaultDate = () => selected || (now.getFullYear() === 2027 ? todayISO : "
    After any change we save() and render() again. Simple and easy to follow. */
 function render() {
   document.querySelectorAll("#tabs button").forEach(b => b.setAttribute("aria-selected", b.dataset.tab === tab));
-  $("#view").innerHTML = { todos: todosView, calendar: calendarView, workouts: workoutsView }[tab]();
+  $("#view").innerHTML = { todos: todosView, calendar: calendarView, workouts: workoutsView, savings: savingsView }[tab]();
 }
 
 function todosView() {
@@ -147,6 +160,63 @@ function workoutsView() {
     ${items ? `<ul class="list">${items}</ul>` : `<p class="empty">No workouts yet. Log your first one above.</p>`}`;
 }
 
+/* ---------- LEARN: money ----------
+   Computers store decimals imprecisely (0.1 + 0.2 = 0.30000000000000004).
+   For money we store whole cents as an integer and only format as dollars for display. */
+const money = c => (c / 100).toLocaleString(undefined, { style: "currency", currency: "USD" });
+const mKey = () => `2027-${String(sMonth + 1).padStart(2, "0")}`;
+const monthEntries = () => state.savings.filter(s => s.date.startsWith(mKey()));
+const monthTotal = () => monthEntries().reduce((sum, s) => sum + s.cents, 0);
+
+/* Split a total by your target percentages. Rounding can leave a cent or two off,
+   so (when targets add up to 100%) the difference goes to the biggest slice. */
+function split(total) {
+  const rows = state.allocations.map(a => ({ ...a, cents: Math.round(total * a.pct / 100) }));
+  const sum = state.allocations.reduce((s, a) => s + a.pct, 0);
+  if (rows.length && Math.abs(sum - 100) < 0.001) {
+    const big = rows.reduce((m, r) => (r.pct > m.pct ? r : m), rows[0]);
+    big.cents += total - rows.reduce((s, r) => s + r.cents, 0);
+  }
+  return { rows, sum };
+}
+
+function allocHTML() {
+  const total = monthTotal();
+  const { rows, sum } = split(total);
+  const warn = Math.abs(sum - 100) < 0.001 ? "" :
+    `<p class="warn">Your targets add up to ${+sum.toFixed(2)}%, not 100%. Fix them under "Edit allocation targets".</p>`;
+  if (!total) return warn + `<p class="empty">Log a deposit to see your split.</p>`;
+  return warn + `<ul class="list">${rows.map(r => `<li><span class="grow">${esc(r.name)} <span class="small">${+r.pct}%</span></span><span class="amt">${money(r.cents)}</span></li>`).join("")}
+    <li><strong class="grow">Total</strong><strong class="amt">${money(rows.reduce((s, r) => s + r.cents, 0))}</strong></li></ul>`;
+}
+
+function savingsView() {
+  const name = new Date(2027, sMonth, 1).toLocaleDateString(undefined, { month: "long" });
+  const last = new Date(2027, sMonth + 1, 0).getDate();
+  const dflt = todayISO.startsWith(mKey()) ? todayISO : mKey() + "-01";
+  const short = d => new Date(d + "T12:00").toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  const items = monthEntries().sort((a, b) => b.date.localeCompare(a.date)).map(x => `
+    <li><span class="grow">${short(x.date)}${x.note ? " · " + esc(x.note) : ""}</span><span class="amt">${money(x.cents)}</span>
+    <button class="del" data-act="del-saving" data-id="${x.id}" aria-label="Delete deposit">✕</button></li>`).join("");
+  const edit = state.allocations.map(a => `<div class="row">
+    <input type="text" value="${esc(a.name)}" data-alloc="${a.id}" data-field="name" aria-label="Fund name">
+    <input type="number" value="${a.pct}" min="0" max="100" step="0.5" style="width:90px" data-alloc="${a.id}" data-field="pct" aria-label="Percent">
+    <button class="del" data-act="del-alloc" data-id="${a.id}" aria-label="Remove ${esc(a.name)}">✕</button></div>`).join("");
+  return `<div class="cal-head"><button data-act="s-prev" ${sMonth === 0 ? "disabled" : ""}>Prev</button><strong>${name} 2027</strong>
+    <button data-act="s-next" ${sMonth === 11 ? "disabled" : ""}>Next</button></div>
+    <p class="total">${money(monthTotal())}</p><p class="small">set aside in ${name}</p>
+    <div class="row"><input type="date" id="s-date" value="${dflt}" min="${mKey()}-01" max="${mKey()}-${last}" aria-label="Date">
+    <input type="number" id="s-amount" min="0" step="0.01" inputmode="decimal" placeholder="Amount" style="width:110px" aria-label="Amount in dollars">
+    <input type="text" id="s-note" placeholder="Note (optional)" aria-label="Note">
+    <button class="primary" data-act="add-saving">Add</button></div>
+    ${items ? `<ul class="list">${items}</ul>` : `<p class="empty">No deposits in ${name} yet.</p>`}
+    <h2>Suggested split for ${name}</h2>
+    <div id="alloc-out">${allocHTML()}</div>
+    <details ${allocOpen ? "open" : ""}><summary>Edit allocation targets</summary>
+      ${edit}<button class="primary" data-act="add-alloc">Add a row</button>
+    </details>`;
+}
+
 /* ---------- LEARN: events ----------
    One click listener for the whole page. Each button has a data-act label
    that tells us what to do. */
@@ -166,15 +236,31 @@ document.addEventListener("click", e => {
   else if (a === "add-workout" && v("#w-date") && Number(v("#w-mins")) > 0)
     state.workouts.push({ id: id(), date: v("#w-date"), type: v("#w-type"), mins: Number(v("#w-mins")), notes: v("#w-notes") });
   else if (a === "del-workout") state.workouts = state.workouts.filter(x => x.id !== t.dataset.id);
+  else if (a === "s-prev") sMonth--;
+  else if (a === "s-next") sMonth++;
+  else if (a === "add-saving" && Number(v("#s-amount")) > 0 && v("#s-date"))
+    state.savings.push({ id: id(), date: v("#s-date"), cents: Math.round(Number(v("#s-amount")) * 100), note: v("#s-note") });
+  else if (a === "del-saving") state.savings = state.savings.filter(x => x.id !== t.dataset.id);
+  else if (a === "add-alloc") { state.allocations.push({ id: id(), name: "New fund", pct: 0 }); allocOpen = true; }
+  else if (a === "del-alloc") { state.allocations = state.allocations.filter(x => x.id !== t.dataset.id); allocOpen = true; }
   else return;
   save(); render();
 });
 /* Press Enter in a text box to add */
 document.addEventListener("keydown", e => {
   if (e.key !== "Enter") return;
-  const map = { "todo-text": "add-todo", "ev-title": "add-event" };
+  const map = { "todo-text": "add-todo", "ev-title": "add-event", "s-amount": "add-saving", "s-note": "add-saving" };
   const btn = map[e.target.id] && $(`[data-act=${map[e.target.id]}]`);
   if (btn) btn.click();
+});
+/* Editing a target: update the data and the split text, but don't redraw the
+   whole screen (that would steal focus from the box you're typing in). */
+document.addEventListener("change", e => {
+  const el = e.target, a = el.dataset.alloc && state.allocations.find(x => x.id === el.dataset.alloc);
+  if (!a) return;
+  if (el.dataset.field === "name") a.name = el.value.trim() || "Untitled";
+  else a.pct = Math.max(0, Number(el.value) || 0);
+  save(); $("#alloc-out").innerHTML = allocHTML();
 });
 render();
 </script>
