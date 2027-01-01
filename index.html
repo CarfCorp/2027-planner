@@ -17,7 +17,7 @@ main{max-width:640px;margin:0 auto;padding:20px 16px 80px}
 h1{font:700 1.6rem/1.2 Georgia,serif;margin:0 0 16px}
 h2{font-size:1.05rem;margin:20px 0 8px}
 nav{display:flex;gap:4px;background:var(--line);padding:4px;border-radius:10px;margin-bottom:20px}
-nav button{flex:1;border:0;background:none;color:var(--muted);padding:9px;border-radius:7px;font:inherit;font-weight:600;cursor:pointer}
+nav button{flex:1;min-width:0;border:0;background:none;color:var(--muted);padding:9px 2px;border-radius:7px;font:inherit;font-size:.85rem;font-weight:600;cursor:pointer}
 nav button[aria-selected=true]{background:var(--surface);color:var(--ink)}
 button,input,select,textarea{font:inherit;color:inherit}
 :focus-visible{outline:3px solid var(--accent);outline-offset:2px}
@@ -30,7 +30,8 @@ input[type=text]{flex:1}
 .list li .grow{flex:1}
 .list .done{text-decoration:line-through;color:var(--muted)}
 .small{color:var(--muted);font-size:.88rem}
-.del{border:0;background:none;color:var(--danger);cursor:pointer;font-size:1.1rem;padding:4px 8px}
+.del{border:0;background:none;color:var(--danger);cursor:pointer;font-size:1.1rem;min-width:40px;min-height:40px;padding:0}
+.edit{color:var(--muted)}
 .empty{color:var(--muted);padding:8px 0}
 /* Calendar grid */
 .cal-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
@@ -51,37 +52,62 @@ input[type=text]{flex:1}
 .warn{color:var(--danger);font-weight:600}
 details{margin-top:16px}
 summary{cursor:pointer;font-weight:600;padding:6px 0}
+.ghost{border:1px solid var(--line);background:var(--surface);border-radius:8px;padding:9px 16px;cursor:pointer}
+.link{border:0;background:none;color:var(--accent);text-decoration:underline;cursor:pointer;padding:0;font:inherit}
+.foot{margin-top:32px}
+#toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 14px;border-radius:10px;display:flex;gap:12px;align-items:center;z-index:20;max-width:92vw}
+#toast[hidden]{display:none}
+#toast button{background:none;border:0;color:inherit;text-decoration:underline;font-weight:700;cursor:pointer}
+dialog{border:1px solid var(--line);border-radius:12px;background:var(--surface);color:var(--ink);width:min(420px,92vw);padding:16px}
+dialog::backdrop{background:rgba(0,0,0,.45)}
+.field{display:block;margin-bottom:10px}
+.field span{display:block;font-size:.88rem;color:var(--muted)}
+.field input,.field select{width:100%}
 </style>
 </head>
 <body>
 <main>
   <h1>2027 Planner</h1>
   <nav role="tablist" id="tabs">
+    <button role="tab" data-tab="today">Today</button>
     <button role="tab" data-tab="todos">To-dos</button>
     <button role="tab" data-tab="calendar">Calendar</button>
     <button role="tab" data-tab="workouts">Workouts</button>
     <button role="tab" data-tab="savings">Savings</button>
   </nav>
   <section id="view"></section>
+  <footer class="foot small">
+    <button class="link" data-act="export">Export backup</button> ·
+    <button class="link" data-act="import">Import backup</button> ·
+    <span id="last-backup"></span>
+    <input type="file" id="import-file" accept=".json,application/json" hidden>
+  </footer>
 </main>
+<div id="toast" role="status" hidden></div>
+<dialog id="edit-dlg" aria-labelledby="edit-title">
+  <h2 id="edit-title">Edit</h2>
+  <div id="edit-body"></div>
+  <div class="row"><button class="primary" data-act="save-edit">Save</button><button class="ghost" data-act="cancel-edit">Cancel</button></div>
+</dialog>
 
 <script>
 /* ---------- LEARN: state + storage ----------
    "state" is all your data in one object. save() writes it to the browser's
    localStorage (stays on this device), and load() reads it back at startup. */
 const KEY = "planner2027";
-let state = {
-  todos: [], events: [], workouts: [], savings: [],
+const defaults = () => ({
+  todos: [], events: [], workouts: [], savings: [], lastBackup: "",
   allocations: [ /* your target split: edit in the app */
     { id: "a1", name: "VTI", pct: 55 }, { id: "a2", name: "VXUS", pct: 25 },
     { id: "a3", name: "BND", pct: 10 }, { id: "a4", name: "Individual stocks", pct: 10 }
   ]
-};
+});
+let state = defaults();
 try { state = { ...state, ...JSON.parse(localStorage.getItem(KEY) || "{}") }; } catch (e) {}
 const save = () => { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {} };
 
 /* UI state (not saved) */
-let tab = "todos", month = 0, selected = null;
+let tab = "today", month = 0, selected = null;
 
 /* ---------- helpers ---------- */
 const $ = (s, el = document) => el.querySelector(s);
@@ -100,15 +126,17 @@ const defaultDate = () => selected || (now.getFullYear() === 2027 ? todayISO : "
    After any change we save() and render() again. Simple and easy to follow. */
 function render() {
   document.querySelectorAll("#tabs button").forEach(b => b.setAttribute("aria-selected", b.dataset.tab === tab));
-  $("#view").innerHTML = { todos: todosView, calendar: calendarView, workouts: workoutsView, savings: savingsView }[tab]();
+  $("#view").innerHTML = { today: todayView, todos: todosView, calendar: calendarView, workouts: workoutsView, savings: savingsView }[tab]();
+  renderFooter();
 }
 
 function todosView() {
-  const items = state.todos.map(t => `
+  const sorted = [...state.todos].sort((a, b) => a.done - b.done || (a.due || "9999").localeCompare(b.due || "9999"));
+  const items = sorted.map(t => `
     <li><input type="checkbox" data-act="toggle" data-id="${t.id}" ${t.done ? "checked" : ""} aria-label="Done">
-    <span class="grow ${t.done ? "done" : ""}">${esc(t.text)}</span>
-    <button class="del" data-act="del-todo" data-id="${t.id}" aria-label="Delete to-do">✕</button></li>`).join("");
+    <span class="grow ${t.done ? "done" : ""}">${esc(t.text)}${dueTag(t)}</span>${actions("todos", t.id)}</li>`).join("");
   return `<div class="row"><input type="text" id="todo-text" placeholder="Add a to-do" aria-label="New to-do">
+    <input type="date" id="todo-due" aria-label="Due date (optional)">
     <button class="primary" data-act="add-todo">Add</button></div>
     ${items ? `<ul class="list">${items}</ul>` : `<p class="empty">Nothing to do yet. Add your first to-do above.</p>`}`;
 }
@@ -131,7 +159,7 @@ function calendarView() {
     const wo = state.workouts.filter(x => x.date === selected);
     detail = `<h2>${nice(selected)}</h2>
       <ul class="list">${ev.map(x => `<li><span class="grow"><strong>${x.time ? esc(x.time) + " " : ""}</strong>${esc(x.title)}</span>
-        <button class="del" data-act="del-event" data-id="${x.id}" aria-label="Delete event">✕</button></li>`).join("")}
+        ${actions("events", x.id)}</li>`).join("")}
         ${wo.map(x => `<li><span class="grow">Workout: ${esc(x.type)}, ${x.mins} min</span></li>`).join("")}</ul>
       ${ev.length || wo.length ? "" : `<p class="empty">Nothing scheduled.</p>`}
       <div class="row"><input type="time" id="ev-time" aria-label="Time">
@@ -149,7 +177,7 @@ function workoutsView() {
   const total = state.workouts.length;
   const items = list.map(w => `<li><span class="grow"><strong>${esc(w.type)}</strong>, ${w.mins} min
     <span class="small">${nice(w.date)}${w.notes ? " · " + esc(w.notes) : ""}</span></span>
-    <button class="del" data-act="del-workout" data-id="${w.id}" aria-label="Delete workout">✕</button></li>`).join("");
+    ${actions("workouts", w.id)}</li>`).join("");
   return `<h2>Log a workout</h2>
     <div class="row"><input type="date" id="w-date" value="${defaultDate()}" min="2027-01-01" max="2027-12-31" aria-label="Date">
     <select id="w-type" aria-label="Type"><option>Strength</option><option>Run</option><option>Walk</option><option>Cycling</option><option>Yoga</option><option>Other</option></select>
@@ -197,7 +225,7 @@ function savingsView() {
   const short = d => new Date(d + "T12:00").toLocaleDateString(undefined, { month: "short", day: "numeric" });
   const items = monthEntries().sort((a, b) => b.date.localeCompare(a.date)).map(x => `
     <li><span class="grow">${short(x.date)}${x.note ? " · " + esc(x.note) : ""}</span><span class="amt">${money(x.cents)}</span>
-    <button class="del" data-act="del-saving" data-id="${x.id}" aria-label="Delete deposit">✕</button></li>`).join("");
+    ${actions("savings", x.id)}</li>`).join("");
   const edit = state.allocations.map(a => `<div class="row">
     <input type="text" value="${esc(a.name)}" data-alloc="${a.id}" data-field="name" aria-label="Fund name">
     <input type="number" value="${a.pct}" min="0" max="100" step="0.5" style="width:90px" data-alloc="${a.id}" data-field="pct" aria-label="Percent">
@@ -217,6 +245,117 @@ function savingsView() {
     </details>`;
 }
 
+/* ---------- LEARN: shared row helpers ---------- */
+const fmtShort = d => new Date(d + "T12:00").toLocaleDateString(undefined, { month: "short", day: "numeric" });
+const overdue = t => !t.done && t.due && t.due < todayISO;
+const dueTag = t => !t.due ? "" : ` <span class="small ${overdue(t) ? "warn" : ""}">${overdue(t) ? "Overdue · " : "Due "}${fmtShort(t.due)}</span>`;
+const actions = (coll, id) =>
+  `<button class="del edit" data-act="edit" data-coll="${coll}" data-id="${id}" aria-label="Edit">✎</button>` +
+  `<button class="del" data-act="del" data-coll="${coll}" data-id="${id}" aria-label="Delete">✕</button>`;
+
+/* ---------- LEARN: the Today screen ----------
+   No new data here. It just filters the data you already have by today's date. */
+function todayView() {
+  const ev = state.events.filter(x => x.date === todayISO).sort((a, b) => a.time.localeCompare(b.time));
+  const td = state.todos.filter(t => !t.done && t.due && t.due <= todayISO).sort((a, b) => a.due.localeCompare(b.due));
+  const wo = state.workouts.filter(x => x.date === todayISO);
+  const evHTML = ev.map(x => `<li><span class="grow"><strong>${x.time ? esc(x.time) + " " : ""}</strong>${esc(x.title)}</span>${actions("events", x.id)}</li>`).join("");
+  const tdHTML = td.map(t => `<li><input type="checkbox" data-act="toggle" data-id="${t.id}" aria-label="Done"><span class="grow">${esc(t.text)}${dueTag(t)}</span></li>`).join("");
+  const woHTML = wo.map(x => `<li><span class="grow"><strong>${esc(x.type)}</strong>, ${x.mins} min${x.notes ? ` <span class="small">${esc(x.notes)}</span>` : ""}</span>${actions("workouts", x.id)}</li>`).join("");
+  return `${now.getFullYear() !== 2027 ? `<p class="small">Your device date is outside 2027, so Today shows ${nice(todayISO)}.</p>` : ""}
+    <p class="total">${nice(todayISO)}</p>
+    <h2>Events</h2>${evHTML ? `<ul class="list">${evHTML}</ul>` : `<p class="empty">No events today.</p>`}
+    <h2>To-dos due</h2>${tdHTML ? `<ul class="list">${tdHTML}</ul>` : `<p class="empty">Nothing due. Give a to-do a due date on the To-dos tab.</p>`}
+    <h2>Workout</h2>${woHTML ? `<ul class="list">${woHTML}</ul>` : `<p class="empty">No workout logged yet. <button class="link" data-tab="workouts">Log one</button></p>`}`;
+}
+
+/* ---------- LEARN: undo ----------
+   Instead of asking "Are you sure?" every time, delete right away, remember
+   the item and where it was, and offer Undo for a few seconds. */
+let toastTimer, undoFn = null;
+function toast(msg, undo) {
+  const t = $("#toast"); undoFn = undo || null;
+  t.innerHTML = esc(msg) + (undo ? ' <button data-act="undo">Undo</button>' : "");
+  t.hidden = false; clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; undoFn = null; }, 6000);
+}
+function remove(coll, id) {
+  const i = state[coll].findIndex(x => x.id === id);
+  if (i < 0) return;
+  const [item] = state[coll].splice(i, 1);
+  save(); render();
+  toast("Deleted", () => { state[coll].splice(i, 0, item); save(); render(); });
+}
+
+/* ---------- LEARN: one edit dialog for everything ----------
+   Each kind of item is described by a list of fields: [key, label, input type].
+   The dialog builds itself from that list, so adding a field later is one line. */
+const WTYPES = ["Strength", "Run", "Walk", "Cycling", "Yoga", "Other"];
+const SCHEMAS = {
+  todos: { title: "Edit to-do", req: ["text"], fields: [["text", "To-do", "text"], ["due", "Due date (optional)", "date"]] },
+  events: { title: "Edit event", req: ["title", "date"], fields: [["date", "Date", "date"], ["time", "Time", "time"], ["title", "Event", "text"]] },
+  workouts: { title: "Edit workout", req: ["date", "mins"], fields: [["date", "Date", "date"], ["type", "Type", "select"], ["mins", "Minutes", "number"], ["notes", "Notes", "text"]] },
+  savings: { title: "Edit deposit", req: ["cents", "date"], fields: [["cents", "Amount ($)", "money"], ["date", "Date", "date"], ["note", "Note", "text"]] }
+};
+let editRef = null;
+function openEdit(coll, id) {
+  const item = state[coll].find(x => x.id === id);
+  if (!item) return;
+  editRef = { coll, id };
+  $("#edit-title").textContent = SCHEMAS[coll].title;
+  $("#edit-body").innerHTML = SCHEMAS[coll].fields.map(([k, label, type]) => {
+    const val = item[k] ?? "";
+    const input = type === "select"
+      ? `<select id="f-${k}">${[...new Set([...WTYPES, val])].map(o => `<option ${o === val ? "selected" : ""}>${esc(o)}</option>`).join("")}</select>`
+      : type === "money" ? `<input id="f-${k}" type="number" min="0" step="0.01" inputmode="decimal" value="${(val / 100).toFixed(2)}">`
+      : `<input id="f-${k}" type="${type}" value="${esc(val)}" ${type === "number" ? 'min="1"' : ""}>`;
+    return `<label class="field"><span>${label}</span>${input}</label>`;
+  }).join("");
+  $("#edit-dlg").showModal();
+}
+function saveEdit() {
+  const { coll, id } = editRef, S = SCHEMAS[coll], item = state[coll].find(x => x.id === id);
+  const next = {};
+  for (const [k, , type] of S.fields) {
+    const raw = $("#f-" + k).value.trim();
+    next[k] = type === "money" ? Math.round(Number(raw) * 100) : type === "number" ? Number(raw) : raw;
+  }
+  const bad = S.req.find(k => !next[k]);
+  if (bad) return $("#f-" + bad).focus();
+  Object.assign(item, next);
+  save(); render(); $("#edit-dlg").close();
+}
+
+/* ---------- LEARN: backup ----------
+   Export turns your data into a JSON text file and hands it to the browser as a
+   download. Import reads a file back in, checks it looks right, then swaps it in. */
+function exportData() {
+  state.lastBackup = new Date().toISOString(); save();
+  const blob = new Blob([JSON.stringify({ version: 1, ...state }, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `planner-2027-backup-${todayISO}.json`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  renderFooter(); toast("Backup downloaded");
+}
+function importData(input) {
+  const f = input.files[0]; input.value = "";
+  if (!f) return;
+  f.text().then(txt => {
+    try {
+      const d = JSON.parse(txt);
+      if (!d || !["todos", "events", "workouts", "savings", "allocations"].every(k => Array.isArray(d[k]))) throw new Error("bad");
+      if (!confirm("Replace everything in the planner with this backup?")) return;
+      state = { ...defaults(), ...d }; save(); render(); toast("Backup imported");
+    } catch (err) { toast("That file doesn't look like a planner backup."); }
+  });
+}
+function renderFooter() {
+  const d = state.lastBackup ? fmtShort(state.lastBackup.slice(0, 10)) : "never";
+  $("#last-backup").textContent = "Last backup: " + d;
+}
+
 /* ---------- LEARN: events ----------
    One click listener for the whole page. Each button has a data-act label
    that tells us what to do. */
@@ -225,22 +364,25 @@ document.addEventListener("click", e => {
   if (!t) return;
   if (t.dataset.tab) { tab = t.dataset.tab; return render(); }
   const a = t.dataset.act, v = s => ($(s) ? $(s).value.trim() : "");
-  if (a === "add-todo" && v("#todo-text")) state.todos.push({ id: id(), text: v("#todo-text"), done: false });
+  if (a === "add-todo" && v("#todo-text")) state.todos.push({ id: id(), text: v("#todo-text"), due: v("#todo-due"), done: false });
   else if (a === "toggle") { const x = state.todos.find(x => x.id === t.dataset.id); x.done = !x.done; }
-  else if (a === "del-todo") state.todos = state.todos.filter(x => x.id !== t.dataset.id);
+  else if (a === "del") return remove(t.dataset.coll, t.dataset.id);
+  else if (a === "edit") return openEdit(t.dataset.coll, t.dataset.id);
+  else if (a === "save-edit") return saveEdit();
+  else if (a === "cancel-edit") return $("#edit-dlg").close();
+  else if (a === "undo") { if (undoFn) undoFn(); undoFn = null; $("#toast").hidden = true; return; }
+  else if (a === "export") return exportData();
+  else if (a === "import") return $("#import-file").click();
   else if (a === "prev") month--;
   else if (a === "next") month++;
   else if (a === "pick") selected = t.dataset.date;
   else if (a === "add-event" && v("#ev-title")) state.events.push({ id: id(), date: selected, time: v("#ev-time"), title: v("#ev-title") });
-  else if (a === "del-event") state.events = state.events.filter(x => x.id !== t.dataset.id);
   else if (a === "add-workout" && v("#w-date") && Number(v("#w-mins")) > 0)
     state.workouts.push({ id: id(), date: v("#w-date"), type: v("#w-type"), mins: Number(v("#w-mins")), notes: v("#w-notes") });
-  else if (a === "del-workout") state.workouts = state.workouts.filter(x => x.id !== t.dataset.id);
   else if (a === "s-prev") sMonth--;
   else if (a === "s-next") sMonth++;
   else if (a === "add-saving" && Number(v("#s-amount")) > 0 && v("#s-date"))
     state.savings.push({ id: id(), date: v("#s-date"), cents: Math.round(Number(v("#s-amount")) * 100), note: v("#s-note") });
-  else if (a === "del-saving") state.savings = state.savings.filter(x => x.id !== t.dataset.id);
   else if (a === "add-alloc") { state.allocations.push({ id: id(), name: "New fund", pct: 0 }); allocOpen = true; }
   else if (a === "del-alloc") { state.allocations = state.allocations.filter(x => x.id !== t.dataset.id); allocOpen = true; }
   else return;
@@ -249,6 +391,7 @@ document.addEventListener("click", e => {
 /* Press Enter in a text box to add */
 document.addEventListener("keydown", e => {
   if (e.key !== "Enter") return;
+  if (e.target.closest("#edit-dlg") && e.target.tagName === "INPUT") return saveEdit();
   const map = { "todo-text": "add-todo", "ev-title": "add-event", "s-amount": "add-saving", "s-note": "add-saving" };
   const btn = map[e.target.id] && $(`[data-act=${map[e.target.id]}]`);
   if (btn) btn.click();
@@ -256,6 +399,7 @@ document.addEventListener("keydown", e => {
 /* Editing a target: update the data and the split text, but don't redraw the
    whole screen (that would steal focus from the box you're typing in). */
 document.addEventListener("change", e => {
+  if (e.target.id === "import-file") return importData(e.target);
   const el = e.target, a = el.dataset.alloc && state.allocations.find(x => x.id === el.dataset.alloc);
   if (!a) return;
   if (el.dataset.field === "name") a.name = el.value.trim() || "Untitled";
