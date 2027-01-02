@@ -63,6 +63,10 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 .field{display:block;margin-bottom:10px}
 .field span{display:block;font-size:.88rem;color:var(--muted)}
 .field input,.field select{width:100%}
+.bar{display:block;height:6px;background:var(--line);border-radius:3px;margin-top:4px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--accent)}
+.list li.warn{color:var(--danger)}
+.rowbtn{display:flex;align-items:center;gap:10px;width:100%;border:0;background:none;padding:0;text-align:left;cursor:pointer}
 </style>
 </head>
 <body>
@@ -73,7 +77,7 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
     <button role="tab" data-tab="todos">To-dos</button>
     <button role="tab" data-tab="calendar">Calendar</button>
     <button role="tab" data-tab="workouts">Workouts</button>
-    <button role="tab" data-tab="savings">Savings</button>
+    <button role="tab" data-tab="money">Money</button>
   </nav>
   <section id="view"></section>
   <footer class="foot small">
@@ -96,14 +100,29 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
    localStorage (stays on this device), and load() reads it back at startup. */
 const KEY = "planner2027";
 const defaults = () => ({
-  todos: [], events: [], workouts: [], savings: [], lastBackup: "",
-  allocations: [ /* your target split: edit in the app */
+  todos: [], events: [], workouts: [], income: [], lastBackup: "",
+  /* Buckets: where every dollar of income goes. These percentages are placeholders. Edit them in the app. */
+  buckets: [
+    { id: "b1", name: "Shared Family Account", pct: 40 },
+    { id: "b2", name: "Investments", pct: 30, invest: true },
+    { id: "b3", name: "High Yield Account", pct: 20 },
+    { id: "b4", name: "Personal", pct: 10 }
+  ],
+  funds: [ /* how the Investments bucket is divided */
     { id: "a1", name: "VTI", pct: 55 }, { id: "a2", name: "VXUS", pct: 25 },
     { id: "a3", name: "BND", pct: 10 }, { id: "a4", name: "Individual stocks", pct: 10 }
   ]
 });
+/* LEARN: migration. Older saves and backups used different names for things.
+   We rename them on load so nothing you already entered is lost. */
+function migrate(d) {
+  if (d && d.savings && !d.income) d.income = d.savings;
+  if (d && d.allocations && !d.funds) d.funds = d.allocations;
+  if (d) { delete d.savings; delete d.allocations; }
+  return d;
+}
 let state = defaults();
-try { state = { ...state, ...JSON.parse(localStorage.getItem(KEY) || "{}") }; } catch (e) {}
+try { state = { ...state, ...migrate(JSON.parse(localStorage.getItem(KEY) || "{}")) }; } catch (e) {}
 const save = () => { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {} };
 
 /* UI state (not saved) */
@@ -118,7 +137,7 @@ const nice = s => new Date(s + "T12:00").toLocaleDateString(undefined, { weekday
 const now = new Date();
 const todayISO = iso(now.getFullYear(), now.getMonth(), now.getDate());
 if (now.getFullYear() === 2027) month = now.getMonth();
-let sMonth = month, allocOpen = false; /* savings month + whether the targets panel is open */
+let sMonth = month, allocOpen = false, mView = "month"; /* savings month + whether the targets panel is open */
 const defaultDate = () => selected || (now.getFullYear() === 2027 ? todayISO : "2027-01-01");
 
 /* ---------- LEARN: render ----------
@@ -126,7 +145,7 @@ const defaultDate = () => selected || (now.getFullYear() === 2027 ? todayISO : "
    After any change we save() and render() again. Simple and easy to follow. */
 function render() {
   document.querySelectorAll("#tabs button").forEach(b => b.setAttribute("aria-selected", b.dataset.tab === tab));
-  $("#view").innerHTML = { today: todayView, todos: todosView, calendar: calendarView, workouts: workoutsView, savings: savingsView }[tab]();
+  $("#view").innerHTML = { today: todayView, todos: todosView, calendar: calendarView, workouts: workoutsView, money: moneyView }[tab]();
   renderFooter();
 }
 
@@ -189,60 +208,109 @@ function workoutsView() {
 }
 
 /* ---------- LEARN: money ----------
-   Computers store decimals imprecisely (0.1 + 0.2 = 0.30000000000000004).
-   For money we store whole cents as an integer and only format as dollars for display. */
+   Money is stored as whole cents (integers) to avoid decimal rounding errors.
+   Each income entry also stores a "snapshot" of how it was split when you logged it,
+   so changing your percentages later never rewrites history. */
 const money = c => (c / 100).toLocaleString(undefined, { style: "currency", currency: "USD" });
+const monthName = m => new Date(2027, m, 1).toLocaleDateString(undefined, { month: "long" });
 const mKey = () => `2027-${String(sMonth + 1).padStart(2, "0")}`;
-const monthEntries = () => state.savings.filter(s => s.date.startsWith(mKey()));
-const monthTotal = () => monthEntries().reduce((sum, s) => sum + s.cents, 0);
+const monthEntries = () => state.income.filter(x => x.date.startsWith(mKey()));
+const sum = list => list.reduce((t, x) => t + x.cents, 0);
 
-/* Split a total by your target percentages. Rounding can leave a cent or two off,
-   so (when targets add up to 100%) the difference goes to the biggest slice. */
-function split(total) {
-  const rows = state.allocations.map(a => ({ ...a, cents: Math.round(total * a.pct / 100) }));
-  const sum = state.allocations.reduce((s, a) => s + a.pct, 0);
-  if (rows.length && Math.abs(sum - 100) < 0.001) {
+function split(total, list) {
+  const rows = list.map(a => ({ id: a.id, name: a.name, pct: a.pct, cents: Math.round(total * a.pct / 100) }));
+  const pctSum = list.reduce((t, a) => t + a.pct, 0);
+  if (rows.length && Math.abs(pctSum - 100) < 0.001) { /* rounding leftovers go to the biggest slice */
     const big = rows.reduce((m, r) => (r.pct > m.pct ? r : m), rows[0]);
-    big.cents += total - rows.reduce((s, r) => s + r.cents, 0);
+    big.cents += total - sum(rows);
   }
-  return { rows, sum };
+  return { rows, pctSum };
+}
+const snapshot = cents => split(cents, state.buckets).rows.map(({ id, name, cents }) => ({ id, name, cents }));
+/* Give every income entry its own saved split, so history can never shift. */
+function freezeSplits() { state.income.forEach(e => { if (!e.split) e.split = snapshot(e.cents); }); }
+const splitOf = e => e.split || snapshot(e.cents); /* entries from before buckets existed get split on the fly */
+
+function totals(entries) {
+  const m = new Map();
+  for (const e of entries) for (const r of splitOf(e)) {
+    const c = m.get(r.id) || { id: r.id, name: r.name, cents: 0 };
+    c.cents += r.cents; m.set(r.id, c);
+  }
+  const pos = i => { const n = state.buckets.findIndex(b => b.id === i); return n < 0 ? 99 : n; };
+  return [...m.values()].map(r => ({ ...r, name: (state.buckets.find(b => b.id === r.id) || r).name }))
+    .sort((a, b) => pos(a.id) - pos(b.id));
 }
 
-function allocHTML() {
-  const total = monthTotal();
-  const { rows, sum } = split(total);
-  const warn = Math.abs(sum - 100) < 0.001 ? "" :
-    `<p class="warn">Your targets add up to ${+sum.toFixed(2)}%, not 100%. Fix them under "Edit allocation targets".</p>`;
-  if (!total) return warn + `<p class="empty">Log a deposit to see your split.</p>`;
-  return warn + `<ul class="list">${rows.map(r => `<li><span class="grow">${esc(r.name)} <span class="small">${+r.pct}%</span></span><span class="amt">${money(r.cents)}</span></li>`).join("")}
-    <li><strong class="grow">Total</strong><strong class="amt">${money(rows.reduce((s, r) => s + r.cents, 0))}</strong></li></ul>`;
+function resultsHTML(entries) {
+  const income = sum(entries);
+  if (!income) return `<p class="empty">No income logged for this period yet.</p>`;
+  const rows = totals(entries);
+  /* Check each entry on its own so a shortfall and an overage can't cancel out */
+  const under = entries.reduce((t, e) => t + Math.max(0, e.cents - sum(splitOf(e))), 0);
+  const over = entries.reduce((t, e) => t + Math.max(0, sum(splitOf(e)) - e.cents), 0);
+  const pct = c => +(c / income * 100).toFixed(1);
+  const line = (name, c, cls = "") => `<li class="${cls}"><span class="grow">${esc(name)} <span class="small">${pct(c)}%</span>
+    <span class="bar"><i style="width:${Math.max(0, pct(c))}%"></i></span></span><span class="amt">${money(c)}</span></li>`;
+  const isInv = r => { const b = state.buckets.find(b => b.id === r.id); return b && (b.invest || /invest/i.test(b.name)); };
+  const inv = rows.find(isInv);
+  const funds = inv && inv.cents && state.funds.length
+    ? `<h2>Investments breakdown <span class="small">${money(inv.cents)}</span></h2><ul class="list">${split(inv.cents, state.funds).rows.map(r =>
+        `<li><span class="grow">${esc(r.name)} <span class="small">${+r.pct}%</span></span><span class="amt">${money(r.cents)}</span></li>`).join("")}</ul>` : "";
+  return `<ul class="list">${rows.map(r => line(r.name, r.cents)).join("")}${under ? line("Unallocated", under, "warn") : ""}${over ? line("Over-allocated", over, "warn") : ""}</ul>${funds}`;
 }
 
-function savingsView() {
-  const name = new Date(2027, sMonth, 1).toLocaleDateString(undefined, { month: "long" });
+const planWarn = () => [["buckets", "Buckets"], ["funds", "Investment funds"]].map(([k, label]) => {
+  const t = state[k].reduce((n, a) => n + a.pct, 0);
+  return !state[k].length || Math.abs(t - 100) < 0.001 ? "" : `<p class="warn">${label} add up to ${+t.toFixed(2)}%, not 100%.</p>`;
+}).join("");
+
+function moneyView() {
+  const toggle = `<div class="row">${[["month", "Month"], ["year", "History"]].map(([v, l]) =>
+    `<button class="${mView === v ? "primary" : "ghost"}" data-act="m-view" data-view="${v}">${l}</button>`).join("")}</div>`;
+  return toggle + (mView === "year" ? historyHTML() : monthHTML());
+}
+
+function monthHTML() {
+  const name = monthName(sMonth), entries = monthEntries();
   const last = new Date(2027, sMonth + 1, 0).getDate();
   const dflt = todayISO.startsWith(mKey()) ? todayISO : mKey() + "-01";
-  const short = d => new Date(d + "T12:00").toLocaleDateString(undefined, { month: "short", day: "numeric" });
-  const items = monthEntries().sort((a, b) => b.date.localeCompare(a.date)).map(x => `
-    <li><span class="grow">${short(x.date)}${x.note ? " · " + esc(x.note) : ""}</span><span class="amt">${money(x.cents)}</span>
-    ${actions("savings", x.id)}</li>`).join("");
-  const edit = state.allocations.map(a => `<div class="row">
-    <input type="text" value="${esc(a.name)}" data-alloc="${a.id}" data-field="name" aria-label="Fund name">
-    <input type="number" value="${a.pct}" min="0" max="100" step="0.5" style="width:90px" data-alloc="${a.id}" data-field="pct" aria-label="Percent">
-    <button class="del" data-act="del-alloc" data-id="${a.id}" aria-label="Remove ${esc(a.name)}">✕</button></div>`).join("");
+  const items = [...entries].sort((a, b) => b.date.localeCompare(a.date)).map(x => `
+    <li><span class="grow">${fmtShort(x.date)}${x.note ? " · " + esc(x.note) : ""}</span><span class="amt">${money(x.cents)}</span>${actions("income", x.id)}</li>`).join("");
+  const rows = (list, key) => list.map(a => `<div class="row">
+    <input type="text" value="${esc(a.name)}" data-alloc="${a.id}" data-list="${key}" data-field="name" aria-label="Name">
+    <input type="number" value="${a.pct}" min="0" max="100" step="0.5" style="width:90px" data-alloc="${a.id}" data-list="${key}" data-field="pct" aria-label="Percent">
+    <button class="del" data-act="del-alloc" data-list="${key}" data-id="${a.id}" aria-label="Remove ${esc(a.name)}">✕</button></div>`).join("");
   return `<div class="cal-head"><button data-act="s-prev" ${sMonth === 0 ? "disabled" : ""}>Prev</button><strong>${name} 2027</strong>
     <button data-act="s-next" ${sMonth === 11 ? "disabled" : ""}>Next</button></div>
-    <p class="total">${money(monthTotal())}</p><p class="small">set aside in ${name}</p>
+    <p class="total">${money(sum(entries))}</p><p class="small">income in ${name}</p>
     <div class="row"><input type="date" id="s-date" value="${dflt}" min="${mKey()}-01" max="${mKey()}-${last}" aria-label="Date">
     <input type="number" id="s-amount" min="0" step="0.01" inputmode="decimal" placeholder="Amount" style="width:110px" aria-label="Amount in dollars">
-    <input type="text" id="s-note" placeholder="Note (optional)" aria-label="Note">
-    <button class="primary" data-act="add-saving">Add</button></div>
-    ${items ? `<ul class="list">${items}</ul>` : `<p class="empty">No deposits in ${name} yet.</p>`}
-    <h2>Suggested split for ${name}</h2>
-    <div id="alloc-out">${allocHTML()}</div>
-    <details ${allocOpen ? "open" : ""}><summary>Edit allocation targets</summary>
-      ${edit}<button class="primary" data-act="add-alloc">Add a row</button>
+    <input type="text" id="s-note" placeholder="Source (paycheck, bonus...)" aria-label="Source">
+    <button class="primary" data-act="add-income">Add</button></div>
+    ${items ? `<ul class="list">${items}</ul>` : `<p class="empty">No income in ${name} yet.</p>`}
+    <h2>Where it went</h2>
+    <div id="alloc-out">${resultsHTML(entries)}</div>
+    <details ${allocOpen ? "open" : ""}><summary>Edit buckets &amp; targets</summary>
+      <p class="small">Changes apply to new income. Past income keeps the split it had when you logged it.</p>
+      <h2>Buckets</h2>${rows(state.buckets, "buckets")}
+      <button class="ghost" data-act="add-alloc" data-list="buckets">Add bucket</button>
+      <h2>Investment funds <span class="small">(divides the Investments bucket)</span></h2>${rows(state.funds, "funds")}
+      <button class="ghost" data-act="add-alloc" data-list="funds">Add fund</button>
+      <div id="plan-warn">${planWarn()}</div>
     </details>`;
+}
+
+function historyHTML() {
+  const byMonth = Array.from({ length: 12 }, (_, m) => state.income.filter(x => x.date.startsWith(`2027-${String(m + 1).padStart(2, "0")}`)));
+  const tot = byMonth.map(sum), ytd = sum(state.income), max = Math.max(...tot, 1), active = tot.filter(Boolean).length;
+  const list = byMonth.map((e, m) => `<li><button class="rowbtn" data-act="open-month" data-m="${m}">
+    <span class="grow"><strong>${monthName(m).slice(0, 3)}</strong> <span class="small">${e.length} ${e.length === 1 ? "entry" : "entries"}</span>
+    <span class="bar"><i style="width:${tot[m] / max * 100}%"></i></span></span><span class="amt">${money(tot[m])}</span></button></li>`).join("");
+  return `<p class="small">Year to date</p><p class="total">${money(ytd)}</p>
+    <p class="small">${active ? `Average ${money(Math.round(ytd / active))} per month with income` : "No income logged yet."}</p>
+    <h2>Where it went, year to date</h2>${resultsHTML(state.income)}
+    <h2>By month <span class="small">(tap a month for details)</span></h2><ul class="list">${list}</ul>`;
 }
 
 /* ---------- LEARN: shared row helpers ---------- */
@@ -295,7 +363,7 @@ const SCHEMAS = {
   todos: { title: "Edit to-do", req: ["text"], fields: [["text", "To-do", "text"], ["due", "Due date (optional)", "date"]] },
   events: { title: "Edit event", req: ["title", "date"], fields: [["date", "Date", "date"], ["time", "Time", "time"], ["title", "Event", "text"]] },
   workouts: { title: "Edit workout", req: ["date", "mins"], fields: [["date", "Date", "date"], ["type", "Type", "select"], ["mins", "Minutes", "number"], ["notes", "Notes", "text"]] },
-  savings: { title: "Edit deposit", req: ["cents", "date"], fields: [["cents", "Amount ($)", "money"], ["date", "Date", "date"], ["note", "Note", "text"]] }
+  income: { title: "Edit income", req: ["cents", "date"], fields: [["cents", "Amount ($)", "money"], ["date", "Date", "date"], ["note", "Source", "text"]] }
 };
 let editRef = null;
 function openEdit(coll, id) {
@@ -322,7 +390,9 @@ function saveEdit() {
   }
   const bad = S.req.find(k => !next[k]);
   if (bad) return $("#f-" + bad).focus();
+  const oldCents = item.cents;
   Object.assign(item, next);
+  if (coll === "income" && item.cents !== oldCents) item.split = snapshot(item.cents); /* amount changed: re-split */
   save(); render(); $("#edit-dlg").close();
 }
 
@@ -331,7 +401,7 @@ function saveEdit() {
    download. Import reads a file back in, checks it looks right, then swaps it in. */
 function exportData() {
   state.lastBackup = new Date().toISOString(); save();
-  const blob = new Blob([JSON.stringify({ version: 1, ...state }, null, 2)], { type: "application/json" });
+  const blob = new Blob([JSON.stringify({ ...state, version: 2 }, null, 2)], { type: "application/json" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = `planner-2027-backup-${todayISO}.json`;
@@ -344,10 +414,10 @@ function importData(input) {
   if (!f) return;
   f.text().then(txt => {
     try {
-      const d = JSON.parse(txt);
-      if (!d || !["todos", "events", "workouts", "savings", "allocations"].every(k => Array.isArray(d[k]))) throw new Error("bad");
+      const d = migrate(JSON.parse(txt));
+      if (!d || !["todos", "events", "workouts", "income"].every(k => Array.isArray(d[k]))) throw new Error("bad");
       if (!confirm("Replace everything in the planner with this backup?")) return;
-      state = { ...defaults(), ...d }; save(); render(); toast("Backup imported");
+      state = { ...defaults(), ...d }; freezeSplits(); save(); render(); toast("Backup imported");
     } catch (err) { toast("That file doesn't look like a planner backup."); }
   });
 }
@@ -381,10 +451,14 @@ document.addEventListener("click", e => {
     state.workouts.push({ id: id(), date: v("#w-date"), type: v("#w-type"), mins: Number(v("#w-mins")), notes: v("#w-notes") });
   else if (a === "s-prev") sMonth--;
   else if (a === "s-next") sMonth++;
-  else if (a === "add-saving" && Number(v("#s-amount")) > 0 && v("#s-date"))
-    state.savings.push({ id: id(), date: v("#s-date"), cents: Math.round(Number(v("#s-amount")) * 100), note: v("#s-note") });
-  else if (a === "add-alloc") { state.allocations.push({ id: id(), name: "New fund", pct: 0 }); allocOpen = true; }
-  else if (a === "del-alloc") { state.allocations = state.allocations.filter(x => x.id !== t.dataset.id); allocOpen = true; }
+  else if (a === "m-view") mView = t.dataset.view;
+  else if (a === "open-month") { sMonth = Number(t.dataset.m); mView = "month"; }
+  else if (a === "add-income" && Number(v("#s-amount")) > 0 && v("#s-date")) {
+    const cents = Math.round(Number(v("#s-amount")) * 100);
+    state.income.push({ id: id(), date: v("#s-date"), cents, note: v("#s-note"), split: snapshot(cents) });
+  }
+  else if (a === "add-alloc") { state[t.dataset.list].push({ id: id(), name: "New", pct: 0 }); allocOpen = true; }
+  else if (a === "del-alloc") { state[t.dataset.list] = state[t.dataset.list].filter(x => x.id !== t.dataset.id); allocOpen = true; }
   else return;
   save(); render();
 });
@@ -392,7 +466,7 @@ document.addEventListener("click", e => {
 document.addEventListener("keydown", e => {
   if (e.key !== "Enter") return;
   if (e.target.closest("#edit-dlg") && e.target.tagName === "INPUT") return saveEdit();
-  const map = { "todo-text": "add-todo", "ev-title": "add-event", "s-amount": "add-saving", "s-note": "add-saving" };
+  const map = { "todo-text": "add-todo", "ev-title": "add-event", "s-amount": "add-income", "s-note": "add-income" };
   const btn = map[e.target.id] && $(`[data-act=${map[e.target.id]}]`);
   if (btn) btn.click();
 });
@@ -400,13 +474,13 @@ document.addEventListener("keydown", e => {
    whole screen (that would steal focus from the box you're typing in). */
 document.addEventListener("change", e => {
   if (e.target.id === "import-file") return importData(e.target);
-  const el = e.target, a = el.dataset.alloc && state.allocations.find(x => x.id === el.dataset.alloc);
+  const el = e.target, a = el.dataset.alloc && state[el.dataset.list].find(x => x.id === el.dataset.alloc);
   if (!a) return;
   if (el.dataset.field === "name") a.name = el.value.trim() || "Untitled";
   else a.pct = Math.max(0, Number(el.value) || 0);
-  save(); $("#alloc-out").innerHTML = allocHTML();
+  save(); $("#alloc-out").innerHTML = resultsHTML(monthEntries()); $("#plan-warn").innerHTML = planWarn();
 });
-render();
+freezeSplits(); save(); render();
 </script>
 </body>
 </html>
